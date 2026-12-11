@@ -1,0 +1,76 @@
+# ============================================================
+# RNA-seq Pipeline Configuration
+# Converted from RNAseq.sh to Snakemake workflow
+# ============================================================
+
+# ---- Sample Configuration ----
+# List each sample with its FASTQ file path(s).
+# Paired-end: provide [R1_path, R2_path]
+# Single-end: provide [reads_path]
+samples:
+  # WT_rep1:
+  #   - /path/to/WT_rep1_R1_001.fastq.gz
+  #   - /path/to/WT_rep1_R2_001.fastq.gz
+  # WT_rep2:
+  #   - /path/to/WT_rep2_R1_001.fastq.gz
+  #   - /path/to/WT_rep2_R2_001.fastq.gz
+
+# ---- Sequencing Mode ----
+paired: true   # true = paired-end, false = single-end
+
+# ---- Threads & Resources ----
+threads: 24
+
+# ---- Trim_Galore Settings ----
+reads_min_length: 20
+trim_galore_quality: 20
+trim_galore_cores: 6    # cores per trim_galore job
+
+# ---- Reference Indexes ----
+# STAR index directory (should contain SAindex, SA, Genome, etc.)
+star_index: "/home/xilab/reference/STAR_index/Drosophlia/dm6-UCSC/STARindex_100bp"
+
+# Hisat2 index prefix (e.g., /path/to/genome_tran → expects genome_tran.1.ht2, etc.)
+hisat2_index: "/home/xilab/reference/hisat2_index/dm6-UCSC/genome_tran/genome_tran"
+
+# RSEM index prefix (e.g., /path/to/dm6-UCSC → expects dm6-UCSC.grp, dm6-UCSC.ti, etc.)
+rsem_index: "/home/xilab/reference/RSEM_index/dm6-UCSC/dm6-UCSC"
+
+# ---- Gene Annotations ----
+genes_gtf: "/home/xilab/reference/Genome/Drosophlia/UCSC/dm6/dm6.refGene.gtf"
+genes_bed: "/home/xilab/reference/Genome/Drosophlia/UCSC/dm6/dm6.refGene.bed"
+
+# ---- Output Directory ----
+output_dir: "results"
+
+# ---- Script Paths (relative to workflow root) ----
+merge_stringtie_results_script: "scripts/merge-stringtie-results.R"
+merge_rsem_results_script: "scripts/merge-RSEM-results.R"
+multiqc_config: "scripts/multiqc_config.yaml"
+
+# ---- deepTools Settings ----
+min_mapping_quality: 30
+bamcoverage_binsize: 10
+
+# ---- RSeQC Settings ----
+rseqc_cores: 4    # parallel jobs within RSeQC
+
+# ---- Qualimap Settings ----
+qualimap_cores: 6
+qualimap_memory: "8G"
+
+# ---- StringTie Settings ----
+stringtie_cores: 2
+stringtie_merge_fpkm: 0.1
+stringtie_merge_tpm: 0.1
+
+# ---- RSEM Settings ----
+rsem_cores: 8
+rsem_seed_length: 25
+
+# ---- featureCounts Settings ----
+featurecounts_cores: 6
+featurecounts_attribute: "gene_name"
+
+# ---- STAR Settings ----
+star_bamsort_ram: 30000000000  # 30 GB

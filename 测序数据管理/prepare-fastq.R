@@ -11,7 +11,7 @@
 # 1.1 标准名称
 # 参考illumina测序仪下机FASTQ命名: https://support.illumina.com/help/BaseSpace_OLH_009008/Content/Source/Informatics/BS/NamingConvention_FASTQ-files-swBS.htm
 # 例： SampleName_S1_L001_R1_001.fastq.gz
-# 特别支持： SampleName_S1_L006_I1_002.fastq.gz
+# 特别支持： SampleName_S1_L006_I1_002.fastq.gz,SampleName_S1_L006_I2_002.fastq.gz
 # SampleName  The sample name provided in the sample sheet. If a sample name is not provided, the file name includes the sample ID, which is a required field in the sample sheet and must be unique.
 # S1  The sample number based on the order that samples are listed in the sample sheet starting with 1. In this example, S1 indicates that this sample is the first sample listed in the sample sheet.
 # NOTE： Reads that cannot be assigned to any sample are written to a FASTQ file for sample number 0, and excluded from downstream analysis.
@@ -67,7 +67,7 @@ if (length(fastq.files) == 0) {
 }
 cat(paste0("检测消息：共发现",length(fastq.files),"个样本以fq.gz或fastq.gz结尾！\n"), file=stderr()) # print error messages to stderr 
 # 解析fastq文件名
-format.standard <- ".*_S\\d+_L00[1-8]_(I1|R1|R2)_00[1-8]\\.fastq\\.gz" # 标准格式
+format.standard <- ".*_S\\d+_L00[1-8]_(I1|I2|R1|R2)_00[1-8]\\.fastq\\.gz" # 标准格式
 res <- data.frame(fastq = basename(fastq.files), path = dirname(fastq.files),IsStandard = "",NewName = "",stringsAsFactors = FALSE)
 # 去除指定目录下的文件
 dirs.escaped <- trimws(unlist(strsplit(opt$'escaped-dirs',split = ",")))
@@ -97,13 +97,13 @@ trans_name <- function(astring, format = format.standard){
   if (!grepl(pattern = format, tmp)) {
     tmp <- gsub("[\\._]([12])[\\._]fastq.gz$","_R\\1.fastq.gz",tmp) # [._]1[._]fastq.gz to _R1.fastq.gz And [._]2[._]fastq.gz to _R2.fastq.gz
     if (!grepl(pattern = format, tmp)) {
-      tmp <- gsub("[\\._](I1|R1|R2)[\\._]fastq.gz$","_\\1_001.fastq.gz",tmp) # [_.]R1[_.]fastq.gz to _R1_001.fastq.gz And [_.]R2[_.]fastq.gz to _R2_001.fastq.gz And [_.]I1[_.]fastq.gz to _I1_001.fastq.gz
+      tmp <- gsub("[\\._](I1|I2|R1|R2)[\\._]fastq.gz$","_\\1_001.fastq.gz",tmp) # [_.]R1[_.]fastq.gz to _R1_001.fastq.gz And [_.]R2[_.]fastq.gz to _R2_001.fastq.gz And [_.]I1[_.]fastq.gz to _I1_001.fastq.gz, [_.]I2[_.]fastq.gz to _I2_001.fastq.gz
       if (!grepl(pattern = format, tmp)) {
-        tmp <- gsub("_(L00[1-8])_(I1|R1|R2)_(00[1-8]).fastq.gz$","_S1_\\1_\\2_\\3.fastq.gz",tmp) # _L001_R1_001.fastq.gz to _S1_L001_R1_001.fastq.gz And _L001_R1_002.fastq.gz to _S1_L001_R1_002.fastq.gz etc.
+        tmp <- gsub("_(L00[1-8])_(I1|I2||R1|R2)_(00[1-8]).fastq.gz$","_S1_\\1_\\2_\\3.fastq.gz",tmp) # _L001_R1_001.fastq.gz to _S1_L001_R1_001.fastq.gz And _L001_R1_002.fastq.gz to _S1_L001_R1_002.fastq.gz etc.
         if (!grepl(pattern = format, tmp)) {
-          tmp <- gsub("_(S[1-96])_([I1|R1|R2)_(00[1-8]).fastq.gz$","_\\1_L001_\\2_\\3.fastq.gz",tmp) # _S1_R1_001.fastq.gz to _S1_L001_R1_001.fastq.gz etc.
+          tmp <- gsub("_(S[1-96])_([I1|I2|R1|R2)_(00[1-8]).fastq.gz$","_\\1_L001_\\2_\\3.fastq.gz",tmp) # _S1_R1_001.fastq.gz to _S1_L001_R1_001.fastq.gz etc.
           if (!grepl(pattern = format, tmp)) {
-            tmp <- gsub("_(I1|R1|R2)_(00[1-8]).fastq.gz$","_S1_L001_\\1_\\2.fastq.gz",tmp) # _R1_001.fastq.gz to _S1_L001_R1_001.fastq.gz etc.
+            tmp <- gsub("_(I1|I2|R1|R2)_(00[1-8]).fastq.gz$","_S1_L001_\\1_\\2.fastq.gz",tmp) # _R1_001.fastq.gz to _S1_L001_R1_001.fastq.gz etc.
             if (!grepl(pattern = format, tmp)) {
               tmp <- gsub("\\.fastq.gz$","_S1_L001_R1_001.fastq.gz",tmp) # .fastq.gz to _S1_L001_R1_001.fastq.gz
             }

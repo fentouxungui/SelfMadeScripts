@@ -1,0 +1,1077 @@
+# ============================================================
+# RNA-seq Pipeline — Snakemake Workflow
+# ============================================================
+# Converted from RNAseq.sh
+# Supports: paired-end & single-end
+# Aligners: STAR + Hisat2 (parallel)
+# Quantification: featureCounts + StringTie + RSEM
+# QC: FastQC, RSeQC, Qualimap, deepTools, MultiQC
+#
+# Usage:
+#   1. Edit config.yaml with your sample paths and reference indexes
+#   2. Create conda env:  conda env create -f workflow/envs/bioinfo.yaml
+#   3. Dry-run:           snakemake -n
+#   4. Run:               snakemake --cores 24
+#   5. Restart from fail: snakemake --cores 24  (just re-run — Snakemake skips completed steps)
+#
+# Key feature: if any step fails, fix the issue and re-run —
+# Snakemake resumes from the failed step, NOT from the beginning.
+# ============================================================
+
+configfile: "config.yaml"
+
+# ---- Load configuration --------------------------------------------------
+SAMPLES         = config["samples"]
+PAIRED          = config["paired"]
+THREADS         = config["threads"]
+MIN_READS_LEN   = config["reads_min_length"]
+TRIM_QUALITY    = config["trim_galore_quality"]
+TRIM_CORES      = config["trim_galore_cores"]
+STAR_INDEX      = config["star_index"]
+HISAT2_INDEX    = config["hisat2_index"]
+RSEM_INDEX      = config["rsem_index"]
+GENES_GTF       = config["genes_gtf"]
+GENES_BED       = config["genes_bed"]
+OUTPUT_DIR      = config["output_dir"]
+MIN_MAPQ        = config["min_mapping_quality"]
+BW_BINSIZE      = config["bamcoverage_binsize"]
+RSEM_CORES      = config["rsem_cores"]
+STRINGTIE_CORES = config["stringtie_cores"]
+FC_CORES        = config["featurecounts_cores"]
+FC_ATTR         = config["featurecounts_attribute"]
+QUALIMAP_MEM    = config["qualimap_memory"]
+QUALIMAP_CORES  = config["qualimap_cores"]
+
+# R / MultiQC scripts (relative to Snakefile directory)
+MERGE_STRINGTIE_R = config.get("merge_stringtie_results_script", "scripts/merge-stringtie-results.R")
+MERGE_RSEM_R      = config.get("merge_rsem_results_script", "scripts/merge-RSEM-results.R")
+MULTIQC_CONF      = config.get("multiqc_config", "scripts/multiqc_config.yaml")
+
+# ---- Derived paths -------------------------------------------------------
+STAR_DIR    = f"{OUTPUT_DIR}/3_aligned_STAR"
+HISAT2_DIR  = f"{OUTPUT_DIR}/3_aligned_Hisat2"
+BW_STAR_DIR = f"{OUTPUT_DIR}/4_bw_STAR"
+BW_HS2_DIR  = f"{OUTPUT_DIR}/4_bw_Hisat2"
+RSEQC_DIR   = f"{OUTPUT_DIR}/5_RSeQC_report"
+QUALIMAP_DIR = f"{OUTPUT_DIR}/5_Qualimap_report"
+FC_DIR      = f"{OUTPUT_DIR}/6_Counts_featureCounts"
+ST_DIR      = f"{OUTPUT_DIR}/6_Counts_StringTie"
+ST_KNOWN_DIR = f"{OUTPUT_DIR}/6_Counts_StringTie_OnlyKnownTranscripts"
+RSEM_DIR    = f"{OUTPUT_DIR}/6_Counts_RSEM"
+MULTIQC_DIR = f"{OUTPUT_DIR}/7_multiQC"
+
+# ---- Helper functions ----------------------------------------------------
+
+def get_trimmed_r1(wildcards):
+    """Return trimmed R1 fastq (PE) for a sample."""
+    return f"{OUTPUT_DIR}/2_trimmed_output/{wildcards.sample}_val_1.fq.gz"
+
+def get_trimmed_r2(wildcards):
+    """Return trimmed R2 fastq (PE) for a sample."""
+    return f"{OUTPUT_DIR}/2_trimmed_output/{wildcards.sample}_val_2.fq.gz"
+
+def get_trimmed_se(wildcards):
+    """Return trimmed SE fastq for a sample."""
+    return f"{OUTPUT_DIR}/2_trimmed_output/{wildcards.sample}_trimmed.fq.gz"
+
+def get_raw_fastqs(wildcards):
+    """Return raw FASTQ file(s) for a sample."""
+    return SAMPLES[wildcards.sample]
+
+def get_star_bams():
+    """Return list of all STAR sorted BAM files."""
+    return expand(f"{STAR_DIR}/{{sample}}.Aligned.sortedByCoord.out.bam", sample=SAMPLES.keys())
+
+def get_hisat2_bams():
+    """Return list of all Hisat2 accepted_hits BAM files."""
+    return expand(f"{HISAT2_DIR}/{{sample}}.accepted_hits.bam", sample=SAMPLES.keys())
+
+def get_sample_labels():
+    """Return list of all sample names (used for deeptools labels)."""
+    return list(SAMPLES.keys())
+
+
+# ---- Rule: all -----------------------------------------------------------
+# The default target — everything the pipeline should produce.
+
+def get_fastqc_targets():
+    """List all FastQC output files (PE → _R1/_R2 suffixes, SE → plain)."""
+    targets = []
+    for s in SAMPLES:
+        if PAIRED:
+            targets += [
+                f"{OUTPUT_DIR}/1_initial_qc/{s}_R1_fastqc.zip",
+                f"{OUTPUT_DIR}/1_initial_qc/{s}_R1_fastqc.html",
+                f"{OUTPUT_DIR}/1_initial_qc/{s}_R2_fastqc.zip",
+                f"{OUTPUT_DIR}/1_initial_qc/{s}_R2_fastqc.html",
+            ]
+        else:
+            targets += [
+                f"{OUTPUT_DIR}/1_initial_qc/{s}_fastqc.zip",
+                f"{OUTPUT_DIR}/1_initial_qc/{s}_fastqc.html",
+            ]
+    return targets
+
+rule all:
+    input:
+        # Step 1 — FastQC raw
+        get_fastqc_targets(),
+        # Step 2 — Trim_Galore
+        expand(f"{OUTPUT_DIR}/2_trimmed_output/{{sample}}_trimming_report.txt", sample=SAMPLES.keys()),
+        # Step 3.1 — STAR alignment + index
+        expand(f"{STAR_DIR}/{{sample}}.Aligned.sortedByCoord.out.bam", sample=SAMPLES.keys()),
+        expand(f"{STAR_DIR}/{{sample}}.Aligned.sortedByCoord.out.bam.bai", sample=SAMPLES.keys()),
+        # Step 3.2 — Hisat2 alignment + BAM + index
+        expand(f"{HISAT2_DIR}/{{sample}}.accepted_hits.bam", sample=SAMPLES.keys()),
+        expand(f"{HISAT2_DIR}/{{sample}}.accepted_hits.bam.bai", sample=SAMPLES.keys()),
+        # Step 4 — deepTools correlation (STAR + Hisat2)
+        f"{STAR_DIR}/readCounts.npz",
+        f"{STAR_DIR}/scatterplot_PearsonCorr_BAMScores.png",
+        f"{HISAT2_DIR}/readCounts.npz",
+        f"{HISAT2_DIR}/scatterplot_PearsonCorr_BAMScores.png",
+        # Step 5 — BigWig files
+        expand(f"{BW_STAR_DIR}/{{sample}}STAR.RPKM.bw", sample=SAMPLES.keys()),
+        expand(f"{BW_HS2_DIR}/{{sample}}Hisat2.RPKM.bw", sample=SAMPLES.keys()),
+        # Step 6A — RSeQC
+        expand(f"{RSEQC_DIR}/{{sample}}_STAR_RSeQC.bam_stat.txt", sample=SAMPLES.keys()),
+        expand(f"{RSEQC_DIR}/{{sample}}_Hisat2_RSeQC.bam_stat.txt", sample=SAMPLES.keys()),
+        # Step 6B — Qualimap (sentinel files)
+        expand(f"{QUALIMAP_DIR}/{{sample}}_STAR/.done", sample=SAMPLES.keys()),
+        expand(f"{QUALIMAP_DIR}/{{sample}}_Hisat2/.done", sample=SAMPLES.keys()),
+        # Step 7.1 — featureCounts
+        f"{FC_DIR}/final_counts.txt",
+        # Step 7.2 — StringTie (merged + known-only)
+        expand(f"{ST_DIR}/results/{{sample}}/stringTie_asm.gtf", sample=SAMPLES.keys()),
+        f"{ST_DIR}/results/gene_count_matrix.csv",
+        f"{ST_DIR}/StringTie_Gene_TPM.csv",
+        expand(f"{ST_KNOWN_DIR}/{{sample}}/stringTie_asm.gtf", sample=SAMPLES.keys()),
+        f"{ST_KNOWN_DIR}/gene_count_matrix.csv",
+        f"{ST_KNOWN_DIR}/StringTie_Gene_TPM.csv",
+        # Step 7.3 — RSEM
+        expand(f"{RSEM_DIR}/Single/{{sample}}.genes.results", sample=SAMPLES.keys()),
+        f"{RSEM_DIR}/RSEM_Gene_Annotated_expected_count.csv",
+        # Step 8 — MultiQC
+        f"{MULTIQC_DIR}/multiqc_report.html",
+
+
+# ============================================================
+# Step 1 — FastQC on raw reads
+# ============================================================
+
+if PAIRED:
+
+    rule fastqc_raw:
+        """Run FastQC on raw FASTQ files (paired-end).
+        Produces {sample}_R1_fastqc.zip/html and {sample}_R2_fastqc.zip/html."""
+        input:
+            r1 = lambda wc: SAMPLES[wc.sample][0],
+            r2 = lambda wc: SAMPLES[wc.sample][1],
+        output:
+            r1_zip  = f"{OUTPUT_DIR}/1_initial_qc/{{sample}}_R1_fastqc.zip",
+            r1_html = f"{OUTPUT_DIR}/1_initial_qc/{{sample}}_R1_fastqc.html",
+            r2_zip  = f"{OUTPUT_DIR}/1_initial_qc/{{sample}}_R2_fastqc.zip",
+            r2_html = f"{OUTPUT_DIR}/1_initial_qc/{{sample}}_R2_fastqc.html",
+        log:
+            f"{OUTPUT_DIR}/1_initial_qc/{{sample}}_fastqc.log",
+        conda:
+            "workflow/envs/bioinfo.yaml"
+        threads: 2
+        shell:
+            """
+            fastqc -o {OUTPUT_DIR}/1_initial_qc -t {threads} {input.r1} {input.r2} 2> {log}
+
+            for fq in {input.r1} {input.r2}; do
+                old_base=$(basename "$fq" .fastq.gz)
+                old_base2=$(basename "$fq" .fq.gz)
+                if [ -f "{OUTPUT_DIR}/1_initial_qc/${{old_base}}_fastqc.zip" ]; then
+                    old_name="$old_base"
+                else
+                    old_name="$old_base2"
+                fi
+                if echo "${{old_name}}" | grep -q "_R1"; then
+                    suffix="_R1"
+                else
+                    suffix="_R2"
+                fi
+                target_name="{wildcards.sample}${{suffix}}"
+                if [ "${{old_name}}" != "${{target_name}}" ]; then
+                    unzip -o "{OUTPUT_DIR}/1_initial_qc/${{old_name}}_fastqc.zip" -d "{OUTPUT_DIR}/1_initial_qc/" 2>/dev/null
+                    rm -f "{OUTPUT_DIR}/1_initial_qc/${{old_name}}_fastqc.zip"
+                    mv "{OUTPUT_DIR}/1_initial_qc/${{old_name}}_fastqc" "{OUTPUT_DIR}/1_initial_qc/${{target_name}}_fastqc"
+                    sed -i "s/${{old_name}}/${{target_name}}.fastq.gz/g" "{OUTPUT_DIR}/1_initial_qc/${{target_name}}_fastqc/fastqc_data.txt"
+                    cd "{OUTPUT_DIR}/1_initial_qc" && zip -r "${{target_name}}_fastqc.zip" "${{target_name}}_fastqc" && rm -rf "${{target_name}}_fastqc"
+                    mv "{OUTPUT_DIR}/1_initial_qc/${{old_name}}_fastqc.html" "{OUTPUT_DIR}/1_initial_qc/${{target_name}}_fastqc.html"
+                fi
+            done
+            """
+
+else:
+
+    rule fastqc_raw:
+        """Run FastQC on raw FASTQ files (single-end).
+        Produces {sample}_fastqc.zip/html."""
+        input:
+            lambda wc: SAMPLES[wc.sample][0],
+        output:
+            zip  = f"{OUTPUT_DIR}/1_initial_qc/{{sample}}_fastqc.zip",
+            html = f"{OUTPUT_DIR}/1_initial_qc/{{sample}}_fastqc.html",
+        log:
+            f"{OUTPUT_DIR}/1_initial_qc/{{sample}}_fastqc.log",
+        conda:
+            "workflow/envs/bioinfo.yaml"
+        threads: 2
+        shell:
+            """
+            fastqc -o {OUTPUT_DIR}/1_initial_qc -t {threads} {input} 2> {log}
+
+            fq={input}
+            old_base=$(basename "$fq" .fastq.gz)
+            old_base2=$(basename "$fq" .fq.gz)
+            if [ -f "{OUTPUT_DIR}/1_initial_qc/${{old_base}}_fastqc.zip" ]; then
+                old_name="$old_base"
+            else
+                old_name="$old_base2"
+            fi
+            target_name="{wildcards.sample}"
+            if [ "${{old_name}}" != "${{target_name}}" ]; then
+                unzip -o "{OUTPUT_DIR}/1_initial_qc/${{old_name}}_fastqc.zip" -d "{OUTPUT_DIR}/1_initial_qc/" 2>/dev/null
+                rm -f "{OUTPUT_DIR}/1_initial_qc/${{old_name}}_fastqc.zip"
+                mv "{OUTPUT_DIR}/1_initial_qc/${{old_name}}_fastqc" "{OUTPUT_DIR}/1_initial_qc/${{target_name}}_fastqc"
+                sed -i "s/${{old_name}}/${{target_name}}.fastq.gz/g" "{OUTPUT_DIR}/1_initial_qc/${{target_name}}_fastqc/fastqc_data.txt"
+                cd "{OUTPUT_DIR}/1_initial_qc" && zip -r "${{target_name}}_fastqc.zip" "${{target_name}}_fastqc" && rm -rf "${{target_name}}_fastqc"
+                mv "{OUTPUT_DIR}/1_initial_qc/${{old_name}}_fastqc.html" "{OUTPUT_DIR}/1_initial_qc/${{target_name}}_fastqc.html"
+            fi
+            """
+
+
+# ============================================================
+# Step 2 — Trim_Galore (adapter + quality trimming)
+# ============================================================
+
+if PAIRED:
+
+    rule trim_galore:
+        """Trim adapters and low-quality bases — paired-end mode."""
+        input:
+            r1 = lambda wc: SAMPLES[wc.sample][0],
+            r2 = lambda wc: SAMPLES[wc.sample][1],
+        output:
+            r1_trimmed = get_trimmed_r1,
+            r2_trimmed = get_trimmed_r2,
+            report      = f"{OUTPUT_DIR}/2_trimmed_output/{{sample}}_trimming_report.txt",
+        log:
+            f"{OUTPUT_DIR}/2_trimmed_output/{{sample}}_trim_galore.log",
+        conda:
+            "workflow/envs/bioinfo.yaml"
+        threads: TRIM_CORES
+        shell:
+            """
+            trim_galore --cores {threads} --fastqc --quality {TRIM_QUALITY} \
+                --length {MIN_READS_LEN} --paired {input.r1} {input.r2} \
+                --basename {wildcards.sample} --output_dir {OUTPUT_DIR}/2_trimmed_output \
+                2>&1 | tee {log}
+
+            # Rename reports (trim_galore names them after input files)
+            r1_base=$(basename {input.r1})
+            r2_base=$(basename {input.r2})
+            rpt_dir={OUTPUT_DIR}/2_trimmed_output
+
+            if [ -f "$rpt_dir/${{r1_base%.fastq.gz}}_trimming_report.txt" ]; then
+                mv "$rpt_dir/${{r1_base%.fastq.gz}}_trimming_report.txt" "{output.report}"
+            elif [ -f "$rpt_dir/${{r1_base%.fq.gz}}_trimming_report.txt" ]; then
+                mv "$rpt_dir/${{r1_base%.fq.gz}}_trimming_report.txt" "{output.report}"
+            else
+                # Try to find any trimming report
+                find "$rpt_dir" -name "*_trimming_report.txt" -newer "{output.r1_trimmed}" | head -1 | xargs -I{{}} mv {{}} "{output.report}"
+            fi
+
+            # Clean up R2 report (we only keep one report per sample)
+            rm -f "$rpt_dir/${{r2_base%.fastq.gz}}_trimming_report.txt" "$rpt_dir/${{r2_base%.fq.gz}}_trimming_report.txt"
+            """
+
+else:
+
+    rule trim_galore:
+        """Trim adapters and low-quality bases — single-end mode."""
+        input:
+            lambda wc: SAMPLES[wc.sample][0],
+        output:
+            trimmed = get_trimmed_se,
+            report  = f"{OUTPUT_DIR}/2_trimmed_output/{{sample}}_trimming_report.txt",
+        log:
+            f"{OUTPUT_DIR}/2_trimmed_output/{{sample}}_trim_galore.log",
+        conda:
+            "workflow/envs/bioinfo.yaml"
+        threads: TRIM_CORES
+        shell:
+            """
+            trim_galore --cores {threads} --fastqc --quality {TRIM_QUALITY} \
+                --length {MIN_READS_LEN} --basename {wildcards.sample} \
+                --output_dir {OUTPUT_DIR}/2_trimmed_output {input} \
+                2>&1 | tee {log}
+
+            # Rename report
+            in_base=$(basename {input})
+            rpt_dir={OUTPUT_DIR}/2_trimmed_output
+            if [ -f "$rpt_dir/${{in_base%.fastq.gz}}_trimming_report.txt" ]; then
+                mv "$rpt_dir/${{in_base%.fastq.gz}}_trimming_report.txt" "{output.report}"
+            elif [ -f "$rpt_dir/${{in_base%.fq.gz}}_trimming_report.txt" ]; then
+                mv "$rpt_dir/${{in_base%.fq.gz}}_trimming_report.txt" "{output.report}"
+            fi
+            """
+
+
+# ============================================================
+# Step 3.1 — STAR alignment
+# ============================================================
+
+rule star_align:
+    """Align trimmed reads to reference genome with STAR.
+    Produces sorted BAM + transcriptome BAM + gene counts."""
+    input:
+        r1 = get_trimmed_r1 if PAIRED else get_trimmed_se,
+        r2 = get_trimmed_r2 if PAIRED else [],
+    output:
+        bam           = f"{STAR_DIR}/{{sample}}.Aligned.sortedByCoord.out.bam",
+        transcriptome = f"{STAR_DIR}/{{sample}}.Aligned.toTranscriptome.out.bam",
+        gene_counts   = f"{STAR_DIR}/{{sample}}.ReadsPerGene.out.tab",
+    log:
+        f"{STAR_DIR}/{{sample}}_STAR.log",
+    conda:
+        "workflow/envs/bioinfo.yaml"
+    threads: THREADS
+    params:
+        star_index = STAR_INDEX,
+        prefix     = f"{STAR_DIR}/{{sample}}.",
+        bamsort_ram = config.get("star_bamsort_ram", 30000000000),
+    shell:
+        """
+        if [ "{PAIRED}" = "True" ]; then
+            STAR \
+                --readFilesCommand zcat \
+                --genomeDir {params.star_index} \
+                --readFilesIn {input.r1} {input.r2} \
+                --runThreadN {threads} \
+                --outSAMtype BAM SortedByCoordinate \
+                --quantMode TranscriptomeSAM GeneCounts \
+                --limitBAMsortRAM {params.bamsort_ram} \
+                --outFileNamePrefix {params.prefix} \
+                > {log} 2>&1
+        else
+            STAR \
+                --readFilesCommand zcat \
+                --genomeDir {params.star_index} \
+                --readFilesIn {input.r1} \
+                --runThreadN {threads} \
+                --outSAMtype BAM SortedByCoordinate \
+                --quantMode TranscriptomeSAM GeneCounts \
+                --limitBAMsortRAM {params.bamsort_ram} \
+                --outFileNamePrefix {params.prefix} \
+                > {log} 2>&1
+        fi
+        """
+
+
+rule star_index:
+    """Index the STAR sorted BAM file."""
+    input:
+        f"{STAR_DIR}/{{sample}}.Aligned.sortedByCoord.out.bam",
+    output:
+        f"{STAR_DIR}/{{sample}}.Aligned.sortedByCoord.out.bam.bai",
+    log:
+        f"{STAR_DIR}/{{sample}}_samtools_index.log",
+    conda:
+        "workflow/envs/bioinfo.yaml"
+    threads: 1
+    shell:
+        "samtools index {input} {output} 2> {log}"
+
+
+# ============================================================
+# Step 3.2 — Hisat2 alignment
+# ============================================================
+
+rule hisat2_align:
+    """Align trimmed reads to reference genome with Hisat2."""
+    input:
+        r1 = get_trimmed_r1 if PAIRED else get_trimmed_se,
+        r2 = get_trimmed_r2 if PAIRED else [],
+    output:
+        sam = f"{HISAT2_DIR}/{{sample}}.sam",
+    log:
+        f"{HISAT2_DIR}/{{sample}}_hisat2.log",
+    params:
+        hisat2_index = HISAT2_INDEX,
+        report       = f"{HISAT2_DIR}/{{sample}}.hisat2.report",
+    conda:
+        "workflow/envs/bioinfo.yaml"
+    threads: THREADS
+    shell:
+        """
+        if [ "{PAIRED}" = "True" ]; then
+            hisat2 -t --dta -p {threads} \
+                -x {params.hisat2_index} \
+                -1 {input.r1} -2 {input.r2} \
+                -S {output.sam} \
+                --summary-file {params.report} \
+                > {log} 2>&1
+        else
+            hisat2 -t --dta -p {threads} \
+                -x {params.hisat2_index} \
+                -U {input.r1} \
+                -S {output.sam} \
+                --summary-file {params.report} \
+                > {log} 2>&1
+        fi
+        """
+
+
+rule hisat2_sam2bam:
+    """Convert Hisat2 SAM to sorted, filtered BAM."""
+    input:
+        f"{HISAT2_DIR}/{{sample}}.sam",
+    output:
+        bam = f"{HISAT2_DIR}/{{sample}}.accepted_hits.bam",
+    log:
+        f"{HISAT2_DIR}/{{sample}}_sam2bam.log",
+    conda:
+        "workflow/envs/bioinfo.yaml"
+    threads: THREADS
+    shell:
+        """
+        samtools view -F 4 -Su {input} | \
+        samtools sort -T {HISAT2_DIR}/{wildcards.sample}.accepted_hits -o {output.bam} - 2> {log}
+        """
+
+
+rule hisat2_index:
+    """Index the Hisat2 accepted_hits BAM file."""
+    input:
+        f"{HISAT2_DIR}/{{sample}}.accepted_hits.bam",
+    output:
+        f"{HISAT2_DIR}/{{sample}}.accepted_hits.bam.bai",
+    conda:
+        "workflow/envs/bioinfo.yaml"
+    threads: 1
+    shell:
+        "samtools index {input} {output}"
+
+
+# ============================================================
+# Step 4 — deepTools: BAM correlation plots
+# ============================================================
+
+rule deeptools_star_summary:
+    """Summarize read counts across STAR BAMs with multiBamSummary."""
+    input:
+        bams = get_star_bams(),
+    output:
+        npz = f"{STAR_DIR}/readCounts.npz",
+        tab = f"{STAR_DIR}/readCounts.tab",
+    log:
+        f"{STAR_DIR}/multiBamSummary_STAR.log",
+    conda:
+        "workflow/envs/bioinfo.yaml"
+    threads: THREADS
+    params:
+        labels = get_sample_labels(),
+    shell:
+        """
+        multiBamSummary bins \
+            --bamfiles {input.bams} \
+            --minMappingQuality {MIN_MAPQ} \
+            --labels {params.labels} \
+            --numberOfProcessor {threads} \
+            --outFileName {output.npz} \
+            --outRawCounts {output.tab} \
+            > {log} 2>&1
+        """
+
+
+rule deeptools_star_plots:
+    """Generate correlation plots and PCA from STAR read counts."""
+    input:
+        f"{STAR_DIR}/readCounts.npz",
+    output:
+        scatter_pearson  = f"{STAR_DIR}/scatterplot_PearsonCorr_BAMScores.png",
+        scatter_spearman = f"{STAR_DIR}/scatterplot_SpearmanCorr_BAMScores.png",
+        heatmap_pearson  = f"{STAR_DIR}/heatmap_PearsonCorr_readCounts.png",
+        heatmap_spearman = f"{STAR_DIR}/heatmap_SpearmanCorr_readCounts.png",
+        pca              = f"{STAR_DIR}/PCA_readCounts.png",
+    log:
+        f"{STAR_DIR}/deeptools_plots_STAR.log",
+    conda:
+        "workflow/envs/bioinfo.yaml"
+    threads: THREADS
+    shell:
+        """
+        plotCorrelation -in {input} --corMethod pearson --skipZeros \
+            --plotTitle "Pearson Correlation of Read Counts" \
+            --whatToPlot scatterplot -o {output.scatter_pearson} --removeOutliers \
+            --outFileCorMatrix {STAR_DIR}/PearsonCorr_BAMScores.tab 2>> {log}
+        plotCorrelation -in {input} --corMethod spearman --skipZeros \
+            --plotTitle "Spearman Correlation of Read Counts" \
+            --whatToPlot scatterplot -o {output.scatter_spearman} --removeOutliers \
+            --outFileCorMatrix {STAR_DIR}/SpearmanCorr_BAMScores.tab 2>> {log}
+        plotCorrelation -in {input} --corMethod spearman --skipZeros \
+            --plotTitle "Spearman Correlation of Read Counts" \
+            --whatToPlot heatmap --colorMap RdYlBu --plotNumbers \
+            -o {output.heatmap_spearman} --removeOutliers \
+            --outFileCorMatrix {STAR_DIR}/SpearmanCorr_readCounts.tab 2>> {log}
+        plotCorrelation -in {input} --corMethod pearson --skipZeros \
+            --plotTitle "Pearson Correlation of Read Counts" \
+            --whatToPlot heatmap --colorMap RdYlBu --plotNumbers \
+            -o {output.heatmap_pearson} --removeOutliers \
+            --outFileCorMatrix {STAR_DIR}/PearsonCorr_readCounts.tab 2>> {log}
+        if [ $(echo {get_sample_labels} | wc -w) -ge 3 ]; then
+            plotPCA -in {input} --plotTitle "PCA plot of Read Counts" \
+                -o {output.pca} 2>> {log}
+        else
+            touch {output.pca}
+        fi
+        """
+
+
+rule deeptools_hisat2_summary:
+    """Summarize read counts across Hisat2 BAMs with multiBamSummary."""
+    input:
+        bams = get_hisat2_bams(),
+    output:
+        npz = f"{HISAT2_DIR}/readCounts.npz",
+        tab = f"{HISAT2_DIR}/readCounts.tab",
+    log:
+        f"{HISAT2_DIR}/multiBamSummary_Hisat2.log",
+    conda:
+        "workflow/envs/bioinfo.yaml"
+    threads: THREADS
+    params:
+        labels = get_sample_labels(),
+    shell:
+        """
+        multiBamSummary bins \
+            --bamfiles {input.bams} \
+            --minMappingQuality {MIN_MAPQ} \
+            --labels {params.labels} \
+            --numberOfProcessor {threads} \
+            --outFileName {output.npz} \
+            --outRawCounts {output.tab} \
+            > {log} 2>&1
+        """
+
+
+rule deeptools_hisat2_plots:
+    """Generate correlation plots and PCA from Hisat2 read counts."""
+    input:
+        f"{HISAT2_DIR}/readCounts.npz",
+    output:
+        scatter_pearson  = f"{HISAT2_DIR}/scatterplot_PearsonCorr_BAMScores.png",
+        scatter_spearman = f"{HISAT2_DIR}/scatterplot_SpearmanCorr_BAMScores.png",
+        heatmap_pearson  = f"{HISAT2_DIR}/heatmap_PearsonCorr_readCounts.png",
+        heatmap_spearman = f"{HISAT2_DIR}/heatmap_SpearmanCorr_readCounts.png",
+        pca              = f"{HISAT2_DIR}/PCA_readCounts.png",
+    log:
+        f"{HISAT2_DIR}/deeptools_plots_Hisat2.log",
+    conda:
+        "workflow/envs/bioinfo.yaml"
+    threads: THREADS
+    shell:
+        """
+        plotCorrelation -in {input} --corMethod pearson --skipZeros \
+            --plotTitle "Pearson Correlation of Read Counts" \
+            --whatToPlot scatterplot -o {output.scatter_pearson} --removeOutliers \
+            --outFileCorMatrix {HISAT2_DIR}/PearsonCorr_BAMScores.tab 2>> {log}
+        plotCorrelation -in {input} --corMethod spearman --skipZeros \
+            --plotTitle "Spearman Correlation of Read Counts" \
+            --whatToPlot scatterplot -o {output.scatter_spearman} --removeOutliers \
+            --outFileCorMatrix {HISAT2_DIR}/SpearmanCorr_BAMScores.tab 2>> {log}
+        plotCorrelation -in {input} --corMethod spearman --skipZeros \
+            --plotTitle "Spearman Correlation of Read Counts" \
+            --whatToPlot heatmap --colorMap RdYlBu --plotNumbers \
+            -o {output.heatmap_spearman} --removeOutliers \
+            --outFileCorMatrix {HISAT2_DIR}/SpearmanCorr_readCounts.tab 2>> {log}
+        plotCorrelation -in {input} --corMethod pearson --skipZeros \
+            --plotTitle "Pearson Correlation of Read Counts" \
+            --whatToPlot heatmap --colorMap RdYlBu --plotNumbers \
+            -o {output.heatmap_pearson} --removeOutliers \
+            --outFileCorMatrix {HISAT2_DIR}/PearsonCorr_readCounts.tab 2>> {log}
+        if [ $(echo {get_sample_labels} | wc -w) -ge 3 ]; then
+            plotPCA -in {input} --plotTitle "PCA plot of Read Counts" \
+                -o {output.pca} 2>> {log}
+        else
+            touch {output.pca}
+        fi
+        """
+
+
+# ============================================================
+# Step 5 — Generate BigWig coverage tracks
+# ============================================================
+
+rule bw_star:
+    """Generate RPKM-normalized BigWig from STAR BAM."""
+    input:
+        f"{STAR_DIR}/{{sample}}.Aligned.sortedByCoord.out.bam",
+    output:
+        f"{BW_STAR_DIR}/{{sample}}STAR.RPKM.bw",
+    log:
+        f"{BW_STAR_DIR}/{{sample}}_bamCoverage.log",
+    conda:
+        "workflow/envs/bioinfo.yaml"
+    threads: 6
+    shell:
+        """
+        bamCoverage -b {input} -o {output} -of bigwig \
+            -p {threads} -bs {BW_BINSIZE} --normalizeUsing RPKM \
+            > {log} 2>&1
+        """
+
+
+rule bw_hisat2:
+    """Generate RPKM-normalized BigWig from Hisat2 BAM."""
+    input:
+        f"{HISAT2_DIR}/{{sample}}.accepted_hits.bam",
+    output:
+        f"{BW_HS2_DIR}/{{sample}}Hisat2.RPKM.bw",
+    log:
+        f"{BW_HS2_DIR}/{{sample}}_bamCoverage.log",
+    conda:
+        "workflow/envs/bioinfo.yaml"
+    threads: 6
+    shell:
+        """
+        bamCoverage -b {input} -o {output} -of bigwig \
+            -p {threads} -bs {BW_BINSIZE} --normalizeUsing RPKM \
+            > {log} 2>&1
+        """
+
+
+# ============================================================
+# Step 6A — RSeQC
+# ============================================================
+
+rule rseqc_star:
+    """RSeQC quality control on STAR alignments."""
+    input:
+        bam = f"{STAR_DIR}/{{sample}}.Aligned.sortedByCoord.out.bam",
+    output:
+        bam_stat       = f"{RSEQC_DIR}/{{sample}}_STAR_RSeQC.bam_stat.txt",
+        read_dist      = f"{RSEQC_DIR}/{{sample}}_STAR_RSeQC.reads_distribution.txt",
+        junction_sat   = f"{RSEQC_DIR}/{{sample}}_STAR_RSeQC.junction_saturation.pdf",
+        junction_annot = f"{RSEQC_DIR}/{{sample}}_STAR_RSeQC.junction_annotation.pdf",
+    log:
+        f"{RSEQC_DIR}/{{sample}}_STAR_rseqc.log",
+    conda:
+        "workflow/envs/bioinfo.yaml"
+    threads: 4
+    params:
+        genes_bed = GENES_BED,
+    shell:
+        """
+        bam_stat.py -i {input.bam} > {output.bam_stat} 2>> {log}
+        read_distribution.py -i {input.bam} -r {params.genes_bed} > {output.read_dist} 2>> {log}
+        junction_saturation.py -i {input.bam} -r {params.genes_bed} \
+            -o {RSEQC_DIR}/{wildcards.sample}_STAR_RSeQC 2>> {log}
+        junction_annotation.py -i {input.bam} -r {params.genes_bed} \
+            -o {RSEQC_DIR}/{wildcards.sample}_STAR_RSeQC 2>> {log}
+        """
+
+
+rule rseqc_hisat2:
+    """RSeQC quality control on Hisat2 alignments."""
+    input:
+        bam = f"{HISAT2_DIR}/{{sample}}.accepted_hits.bam",
+    output:
+        bam_stat       = f"{RSEQC_DIR}/{{sample}}_Hisat2_RSeQC.bam_stat.txt",
+        read_dist      = f"{RSEQC_DIR}/{{sample}}_Hisat2_RSeQC.reads_distribution.txt",
+        junction_sat   = f"{RSEQC_DIR}/{{sample}}_Hisat2_RSeQC.junction_saturation.pdf",
+        junction_annot = f"{RSEQC_DIR}/{{sample}}_Hisat2_RSeQC.junction_annotation.pdf",
+    log:
+        f"{RSEQC_DIR}/{{sample}}_Hisat2_rseqc.log",
+    conda:
+        "workflow/envs/bioinfo.yaml"
+    threads: 4
+    params:
+        genes_bed = GENES_BED,
+    shell:
+        """
+        bam_stat.py -i {input.bam} > {output.bam_stat} 2>> {log}
+        read_distribution.py -i {input.bam} -r {params.genes_bed} > {output.read_dist} 2>> {log}
+        junction_saturation.py -i {input.bam} -r {params.genes_bed} \
+            -o {RSEQC_DIR}/{wildcards.sample}_Hisat2_RSeQC 2>> {log}
+        junction_annotation.py -i {input.bam} -r {params.genes_bed} \
+            -o {RSEQC_DIR}/{wildcards.sample}_Hisat2_RSeQC 2>> {log}
+        """
+
+
+# ============================================================
+# Step 6B — Qualimap
+# ============================================================
+
+rule qualimap_star:
+    """Qualimap BAM QC + RNA-seq QC on STAR alignments."""
+    input:
+        f"{STAR_DIR}/{{sample}}.Aligned.sortedByCoord.out.bam",
+    output:
+        touch(f"{QUALIMAP_DIR}/{{sample}}_STAR/.done"),
+    log:
+        f"{QUALIMAP_DIR}/{{sample}}_STAR_qualimap.log",
+    conda:
+        "workflow/envs/bioinfo.yaml"
+    threads: QUALIMAP_CORES
+    params:
+        gtf         = GENES_GTF,
+        outdir_bam  = f"{QUALIMAP_DIR}/{{sample}}_STAR",
+        mem         = QUALIMAP_MEM,
+    shell:
+        """
+        qualimap bamqc -bam {input} \
+            -outdir {params.outdir_bam} -nt {threads} --java-mem-size={params.mem} \
+            > {log} 2>&1
+        qualimap rnaseq -bam {input} -gtf {params.gtf} \
+            -outdir {params.outdir_bam} --java-mem-size={params.mem} \
+            >> {log} 2>&1
+        touch {output}
+        """
+
+
+rule qualimap_hisat2:
+    """Qualimap BAM QC + RNA-seq QC on Hisat2 alignments."""
+    input:
+        f"{HISAT2_DIR}/{{sample}}.accepted_hits.bam",
+    output:
+        touch(f"{QUALIMAP_DIR}/{{sample}}_Hisat2/.done"),
+    log:
+        f"{QUALIMAP_DIR}/{{sample}}_Hisat2_qualimap.log",
+    conda:
+        "workflow/envs/bioinfo.yaml"
+    threads: QUALIMAP_CORES
+    params:
+        gtf         = GENES_GTF,
+        outdir_bam  = f"{QUALIMAP_DIR}/{{sample}}_Hisat2",
+        mem         = QUALIMAP_MEM,
+    shell:
+        """
+        qualimap bamqc -bam {input} \
+            -outdir {params.outdir_bam} -nt {threads} --java-mem-size={params.mem} \
+            > {log} 2>&1
+        qualimap rnaseq -bam {input} -gtf {params.gtf} \
+            -outdir {params.outdir_bam} --java-mem-size={params.mem} \
+            >> {log} 2>&1
+        touch {output}
+        """
+
+
+# ============================================================
+# Step 7.1 — featureCounts
+# ============================================================
+
+rule featurecounts:
+    """Count reads per gene with featureCounts on STAR BAMs."""
+    input:
+        bams = get_star_bams(),
+    output:
+        counts   = f"{FC_DIR}/final_counts.txt",
+        summary  = f"{FC_DIR}/final_counts.txt.summary",
+    log:
+        f"{FC_DIR}/featureCounts.log",
+    conda:
+        "workflow/envs/bioinfo.yaml"
+    threads: FC_CORES
+    params:
+        gtf   = GENES_GTF,
+        attr  = FC_ATTR,
+        paired = PAIRED,
+    shell:
+        """
+        if [ "{params.paired}" = "True" ]; then
+            featureCounts -a {params.gtf} -F GTF -o {output.counts} \
+                -g '{params.attr}' -T {threads} -M -p {input.bams} \
+                > {log} 2>&1
+        else
+            featureCounts -a {params.gtf} -F GTF -o {output.counts} \
+                -g '{params.attr}' -T {threads} -M {input.bams} \
+                > {log} 2>&1
+        fi
+        """
+
+
+# ============================================================
+# Step 7.2 — StringTie assembly + quantification
+# ============================================================
+
+rule stringtie_assemble:
+    """Assemble transcripts per sample with StringTie (uses Hisat2 BAMs)."""
+    input:
+        f"{HISAT2_DIR}/{{sample}}.accepted_hits.bam",
+    output:
+        f"{ST_DIR}/Make-Reference/{{sample}}.transcripts.gtf",
+    log:
+        f"{ST_DIR}/Make-Reference/{{sample}}_stringtie_assemble.log",
+    conda:
+        "workflow/envs/bioinfo.yaml"
+    threads: STRINGTIE_CORES
+    params:
+        gtf = GENES_GTF,
+    shell:
+        """
+        stringtie {input} -G {params.gtf} \
+            -o {output} -p {threads} \
+            > {log} 2>&1
+        """
+
+
+rule stringtie_merge:
+    """Merge all sample transcript GTFs into a non-redundant set."""
+    input:
+        expand(f"{ST_DIR}/Make-Reference/{{sample}}.transcripts.gtf", sample=SAMPLES.keys()),
+    output:
+        merged = f"{ST_DIR}/Make-Reference/StringTie_merged.gtf",
+    log:
+        f"{ST_DIR}/Make-Reference/stringtie_merge.log",
+    conda:
+        "workflow/envs/bioinfo.yaml"
+    params:
+        gtf = GENES_GTF,
+        f   = config["stringtie_merge_fpkm"],
+        t   = config["stringtie_merge_tpm"],
+    shell:
+        """
+        stringtie --merge -G {params.gtf} -F {params.f} -T {params.t} -i \
+            -o {output.merged} {input} \
+            > {log} 2>&1
+        """
+
+
+rule gffcompare:
+    """Compare merged StringTie GTF to reference annotation."""
+    input:
+        f"{ST_DIR}/Make-Reference/StringTie_merged.gtf",
+    output:
+        annotated = f"{ST_DIR}/Make-Reference/gffcmp.annotated.gtf",
+        stats     = f"{ST_DIR}/Make-Reference/gffcmp.stats",
+    log:
+        f"{ST_DIR}/Make-Reference/gffcompare.log",
+    conda:
+        "workflow/envs/bioinfo.yaml"
+    params:
+        ref_gtf = GENES_GTF,
+        prefix  = f"{ST_DIR}/Make-Reference/gffcmp",
+    shell:
+        """
+        gffcompare -r {params.ref_gtf} -o {params.prefix} {input} \
+            > {log} 2>&1
+        # gffcompare appends .annotated.gtf to the prefix
+        # The stats file is gffcmp.stats
+        """
+
+
+rule stringtie_quantify_merged:
+    """Quantify expression using the merged + annotated GTF."""
+    input:
+        bam  = f"{HISAT2_DIR}/{{sample}}.accepted_hits.bam",
+        gtf  = f"{ST_DIR}/Make-Reference/gffcmp.annotated.gtf",
+    output:
+        asm          = f"{ST_DIR}/results/{{sample}}/stringTie_asm.gtf",
+        abund        = f"{ST_DIR}/results/{{sample}}/gene_abundence.tab",
+        known_cov    = f"{ST_DIR}/results/{{sample}}/known.cov_refs.gtf",
+    log:
+        f"{ST_DIR}/results/{{sample}}_stringtie_quant.log",
+    conda:
+        "workflow/envs/bioinfo.yaml"
+    threads: STRINGTIE_CORES
+    shell:
+        """
+        mkdir -p {ST_DIR}/results/{wildcards.sample}
+        stringtie {input.bam} -eB -G {input.gtf} \
+            -o {output.asm} -p {threads} \
+            -A {output.abund} -C {output.known_cov} \
+            > {log} 2>&1
+        """
+
+
+rule stringtie_quantify_known:
+    """Quantify expression using only the reference (known) GTF."""
+    input:
+        bam = f"{HISAT2_DIR}/{{sample}}.accepted_hits.bam",
+    output:
+        asm       = f"{ST_KNOWN_DIR}/{{sample}}/stringTie_asm.gtf",
+        abund     = f"{ST_KNOWN_DIR}/{{sample}}/gene_abundence.tab",
+        known_cov = f"{ST_KNOWN_DIR}/{{sample}}/known.cov_refs.gtf",
+    log:
+        f"{ST_KNOWN_DIR}/{{sample}}_stringtie_quant.log",
+    conda:
+        "workflow/envs/bioinfo.yaml"
+    threads: STRINGTIE_CORES
+    params:
+        gtf = GENES_GTF,
+    shell:
+        """
+        mkdir -p {ST_KNOWN_DIR}/{wildcards.sample}
+        stringtie {input.bam} -eB -G {params.gtf} \
+            -o {output.asm} -p {threads} \
+            -A {output.abund} -C {output.known_cov} \
+            > {log} 2>&1
+        """
+
+
+rule stringtie_prepde_merged:
+    """Run prepDE.py to generate count matrix from merged StringTie results."""
+    input:
+        expand(f"{ST_DIR}/results/{{sample}}/stringTie_asm.gtf", sample=SAMPLES.keys()),
+    output:
+        gene_matrix  = f"{ST_DIR}/results/gene_count_matrix.csv",
+        trans_matrix = f"{ST_DIR}/results/transcript_count_matrix.csv",
+    log:
+        f"{ST_DIR}/results/prepDE_merged.log",
+    conda:
+        "workflow/envs/bioinfo.yaml"
+    shell:
+        """
+        cd {ST_DIR}/results
+        for d in */; do
+            sample=$(basename "$d")
+            echo -e "$sample\\t./$sample/stringTie_asm.gtf"
+        done > sample.list
+        prepDE.py -i sample.list > {log} 2>&1
+        rm sample.list
+        """
+
+
+rule stringtie_prepde_known:
+    """Run prepDE.py to generate count matrix from known-only StringTie results."""
+    input:
+        expand(f"{ST_KNOWN_DIR}/{{sample}}/stringTie_asm.gtf", sample=SAMPLES.keys()),
+    output:
+        gene_matrix  = f"{ST_KNOWN_DIR}/gene_count_matrix.csv",
+        trans_matrix = f"{ST_KNOWN_DIR}/transcript_count_matrix.csv",
+    log:
+        f"{ST_KNOWN_DIR}/prepDE_known.log",
+    conda:
+        "workflow/envs/bioinfo.yaml"
+    shell:
+        """
+        cd {ST_KNOWN_DIR}
+        for d in */; do
+            sample=$(basename "$d")
+            echo -e "$sample\\t./$sample/stringTie_asm.gtf"
+        done > sample.list
+        prepDE.py -i sample.list > {log} 2>&1
+        rm sample.list
+        """
+
+
+rule stringtie_merge_r:
+    """Run merge-stringtie-results.R on merged StringTie results."""
+    input:
+        f"{ST_DIR}/results/gene_count_matrix.csv",
+    output:
+        f"{ST_DIR}/StringTie_Gene_TPM.csv",
+    log:
+        f"{ST_DIR}/merge_stringtie_R.log",
+    conda:
+        "workflow/envs/bioinfo.yaml"
+    shell:
+        """
+        Rscript {MERGE_STRINGTIE_R} -p {ST_DIR}/results > {log} 2>&1
+        """
+
+
+rule stringtie_known_merge_r:
+    """Run merge-stringtie-results.R on known-only StringTie results."""
+    input:
+        f"{ST_KNOWN_DIR}/gene_count_matrix.csv",
+    output:
+        f"{ST_KNOWN_DIR}/StringTie_Gene_TPM.csv",
+    log:
+        f"{ST_KNOWN_DIR}/merge_stringtie_R.log",
+    conda:
+        "workflow/envs/bioinfo.yaml"
+    shell:
+        """
+        Rscript {MERGE_STRINGTIE_R} -p {ST_KNOWN_DIR} > {log} 2>&1
+        """
+
+
+# ============================================================
+# Step 7.3 — RSEM quantification
+# ============================================================
+
+rule rsem_quantify:
+    """Quantify gene/isoform expression with RSEM on STAR transcriptome BAMs."""
+    input:
+        f"{STAR_DIR}/{{sample}}.Aligned.toTranscriptome.out.bam",
+    output:
+        genes    = f"{RSEM_DIR}/Single/{{sample}}.genes.results",
+        isoforms = f"{RSEM_DIR}/Single/{{sample}}.isoforms.results",
+    log:
+        f"{RSEM_DIR}/Single/{{sample}}_rsem.log",
+    conda:
+        "workflow/envs/bioinfo.yaml"
+    threads: RSEM_CORES
+    params:
+        rsem_index = RSEM_INDEX,
+        paired     = PAIRED,
+    shell:
+        """
+        if [ "{params.paired}" = "True" ]; then
+            rsem-calculate-expression --time -p {threads} --bam --paired-end \
+                {input} {params.rsem_index} \
+                {RSEM_DIR}/Single/{wildcards.sample} \
+                > {log} 2>&1
+        else
+            rsem-calculate-expression --time -p {threads} --bam \
+                {input} {params.rsem_index} \
+                {RSEM_DIR}/Single/{wildcards.sample} \
+                > {log} 2>&1
+        fi
+        """
+
+
+rule rsem_merge_r:
+    """Merge per-sample RSEM results into gene- and isoform-level matrices."""
+    input:
+        expand(f"{RSEM_DIR}/Single/{{sample}}.genes.results", sample=SAMPLES.keys()),
+    output:
+        gene_expected  = f"{RSEM_DIR}/RSEM_Gene_Annotated_expected_count.csv",
+        gene_tpm       = f"{RSEM_DIR}/RSEM_Gene_Annotated_TPM.csv",
+        gene_fpkm      = f"{RSEM_DIR}/RSEM_Gene_Annotated_FPKM.csv",
+        iso_expected   = f"{RSEM_DIR}/RSEM_Isform_Annotated_expected_count.csv",
+        iso_tpm        = f"{RSEM_DIR}/RSEM_Isform_Annotated_TPM.csv",
+        iso_fpkm       = f"{RSEM_DIR}/RSEM_Isform_Annotated_FPKM.csv",
+    log:
+        f"{RSEM_DIR}/merge_RSEM_R.log",
+    conda:
+        "workflow/envs/bioinfo.yaml"
+    params:
+        gtf = GENES_GTF,
+    shell:
+        """
+        Rscript {MERGE_RSEM_R} -g {params.gtf} -p {RSEM_DIR}/Single -o {RSEM_DIR} > {log} 2>&1
+        """
+
+
+# ============================================================
+# Step 8 — MultiQC report
+# ============================================================
+
+rule multiqc:
+    """Generate MultiQC summary report from all pipeline outputs."""
+    input:
+        fastqc_raw    = get_fastqc_targets(),
+        star_logs     = expand(f"{STAR_DIR}/{{sample}}_STAR.log", sample=SAMPLES.keys()),
+        hisat2_logs   = expand(f"{HISAT2_DIR}/{{sample}}_hisat2.log", sample=SAMPLES.keys()),
+        rseqc_reports = expand(f"{RSEQC_DIR}/{{sample}}_STAR_RSeQC.bam_stat.txt", sample=SAMPLES.keys()),
+        featurecounts = f"{FC_DIR}/final_counts.txt.summary",
+    output:
+        f"{MULTIQC_DIR}/multiqc_report.html",
+    log:
+        f"{MULTIQC_DIR}/multiqc.log",
+    conda:
+        "workflow/envs/bioinfo.yaml"
+    params:
+        config = MULTIQC_CONF,
+    shell:
+        """
+        multiqc -f {OUTPUT_DIR} --outdir {MULTIQC_DIR} -c {params.config} \
+            > {log} 2>&1
+        """

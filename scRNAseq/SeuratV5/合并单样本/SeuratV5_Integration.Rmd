@@ -41,7 +41,7 @@ library(clustree)
 library(ggplot2)
 library(patchwork)
 library(qs2)
-options(future.globals.maxSize = 10 * 1024 ^ 3) # max 10GB
+options(future.globals.maxSize = 30 * 1024 ^ 3) # max 10GB
 ```
 
 ## Introduction
@@ -58,11 +58,13 @@ Seurat v5 assays store data in layers. These layers can store raw, un-normalized
 ```
 
 ```{r}
-st_il972 <- readRDS("../../single/ST_lL972/1.Rds-file/ST_lL972.rds")
-st72 <- readRDS("../../single/ST72/1.Rds-file/ST72.rds")
+st_il972 <- qs_read("../../Single/colon-tumor/colon-tumor.qs2")
+st72 <- qs_read("../../Single/colon-control/colon-control.qs2")
+# st_3 <- qs_read("../Single/colon-tumor/colon-tumor.qs2")
 ```
 
 ```{r}
+# obj <- merge(st_il972, list(st72, st_3))
 obj <- merge(st_il972, st72)
 obj
 ```
@@ -91,7 +93,9 @@ We can now visualize the results of a standard analysis without integration. Not
 
 ```{r unintegratedUMAP, fig.height=5, fig.width=14}
 obj <- FindNeighbors(obj, dims=1:30, reduction = 'pca')
-obj <- FindClusters(obj, resolution = 2, cluster.name = "unintegrated_clusters")
+for (i in seq(0.2,2, 0.2)) {
+  obj <- FindClusters(obj,resolution = i, cluster.name = paste0('unintegrated_clusters_res_', i))
+}
 obj <- RunUMAP(obj, dims = 1:30, reduction = 'pca', reduction.name = 'umap.unintegrated')
 obj <- RunTSNE(obj, dims = 1:30, reduction = 'pca', reduction.name = 'tsne.unintegrated')
 # visualize by batch and cell type annotation
@@ -139,7 +143,8 @@ obj <- IntegrateLayers(
 
 ```{r integratelayersfastmnn}
 obj <- IntegrateLayers(
-  object = obj, method = FastMNNIntegration,
+  object = obj, 
+  method = FastMNNIntegration,
   new.reduction = 'integrated.mnn',
   verbose = FALSE)
 ```
@@ -165,28 +170,38 @@ For any of the methods, we can now visualize and cluster the datasets. We show t
 
 ```{r integratedprojections, fig.height=16, fig.width=16}
 obj <- FindNeighbors(obj, reduction = 'integrated.cca', dims = 1:30)
-obj <- FindClusters(obj,resolution = c(0.2,0.4,0.6,0.8,1.0,1.2,1.4,1.6,1.8,2), cluster.name = paste0('cca_clusters_res_',c(0.2,0.4,0.6,0.8,1.0,1.2,1.4,1.6,1.8,2)))
+for (i in seq(0.2,2, 0.2)) {
+  obj <- FindClusters(obj,resolution = i, cluster.name = paste0('cca_clusters_res_', i))
+}
 obj <- RunUMAP(obj, reduction = "integrated.cca", dims = 1:30, reduction.name = 'umap.cca')
 obj <- RunTSNE(obj, reduction = "integrated.cca", dims = 1:30, reduction.name = 'tsne.cca')
 
 
 obj <- FindNeighbors(obj, reduction = 'integrated.scvi', dims = 1:30)
-obj <- FindClusters(obj,resolution = c(0.2,0.4,0.6,0.8,1.0,1.2,1.4,1.6,1.8,2), cluster.name = paste0('scvi_clusters_res_',c(0.2,0.4,0.6,0.8,1.0,1.2,1.4,1.6,1.8,2)))
+for (i in seq(0.2,2, 0.2)) {
+  obj <- FindClusters(obj,resolution = i, cluster.name = paste0('scvi_clusters_res_', i))
+}
 obj <- RunUMAP(obj, reduction = "integrated.scvi", dims = 1:30, reduction.name = 'umap.scvi')
 obj <- RunTSNE(obj, reduction = "integrated.scvi", dims = 1:30, reduction.name = 'tsne.scvi')
 
 obj <- FindNeighbors(obj, reduction = 'integrated.rpca', dims = 1:30)
-obj <- FindClusters(obj,resolution = c(0.2,0.4,0.6,0.8,1.0,1.2,1.4,1.6,1.8,2), cluster.name = paste0('rpca_clusters_res_',c(0.2,0.4,0.6,0.8,1.0,1.2,1.4,1.6,1.8,2)))
+for (i in seq(0.2,2, 0.2)) {
+  obj <- FindClusters(obj,resolution = i, cluster.name = paste0('rpca_clusters_res_', i))
+}
 obj <- RunUMAP(obj, reduction = "integrated.rpca", dims = 1:30, reduction.name = 'umap.rpca')
 obj <- RunTSNE(obj, reduction = "integrated.rpca", dims = 1:30, reduction.name = 'tsne.rpca')
 
 obj <- FindNeighbors(obj, reduction = 'harmony', dims = 1:30)
-obj <- FindClusters(obj,resolution = c(0.2,0.4,0.6,0.8,1.0,1.2,1.4,1.6,1.8,2), cluster.name = paste0('harmony_clusters_res_',c(0.2,0.4,0.6,0.8,1.0,1.2,1.4,1.6,1.8,2)))
+for (i in seq(0.2,2, 0.2)) {
+  obj <- FindClusters(obj,resolution = i, cluster.name = paste0('harmony_clusters_res_', i))
+}
 obj <- RunUMAP(obj, reduction = "harmony", dims = 1:30, reduction.name = 'umap.harmony')
 obj <- RunTSNE(obj, reduction = "harmony", dims = 1:30, reduction.name = 'tsne.harmony')
 
 obj <- FindNeighbors(obj, reduction = 'integrated.mnn', dims = 1:30)
-obj <- FindClusters(obj,resolution = c(0.2,0.4,0.6,0.8,1.0,1.2,1.4,1.6,1.8,2), cluster.name = paste0('mnn_clusters_res_',c(0.2,0.4,0.6,0.8,1.0,1.2,1.4,1.6,1.8,2)))
+for (i in seq(0.2,2, 0.2)) {
+  obj <- FindClusters(obj,resolution = i, cluster.name = paste0('mnn_clusters_res_', i))
+}
 obj <- RunUMAP(obj, reduction = "integrated.mnn", dims = 1:30, reduction.name = 'umap.mnn')
 obj <- RunTSNE(obj, reduction = "integrated.mnn", dims = 1:30, reduction.name = 'tsne.mnn')
 ```

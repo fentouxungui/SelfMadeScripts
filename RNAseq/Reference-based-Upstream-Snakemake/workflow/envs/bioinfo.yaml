@@ -1,0 +1,32 @@
+# Conda environment for RNA-seq pipeline
+# Install: conda env create -f workflow/envs/bioinfo.yaml
+# Activate: conda activate bioinfo
+name: bioinfo
+channels:
+  - conda-forge
+  - bioconda
+  - defaults
+dependencies:
+  # QC
+  - fastqc
+  - multiqc
+  # Trimming
+  - trim-galore
+  # Alignment
+  - star
+  - hisat2
+  - samtools
+  # deepTools
+  - deeptools
+  # RNA-seq QC
+  - rseqc
+  - qualimap
+  # Quantification
+  - subread        # featureCounts
+  - gffcompare
+  - stringtie=2.2.1
+  - rsem
+  # R packages for merging results
+  - r-base>=4.0
+  - r-optparse
+  - bioconductor-rtracklayer

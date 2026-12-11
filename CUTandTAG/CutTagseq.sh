@@ -79,15 +79,15 @@ print_usage_and_exit(){
         
         使用案例：
         # 果蝇
-        sh ATACseq.sh -p true
+        sh CutTagseq.sh -p true
         # 小鼠
-        sh ATACseq.sh \\
+        sh CutTagseq.sh \\
         -i  /data0/reference/bowtie2_index/mm10/mm10 \\
         -g /data0/reference/UCSC/mm10/mm10.knownGene.bed \\
         -b /data0/reference/encode-atac-seq-pipeline/mm10/mm10.blacklist.bed \\
         -p true
         # 人
-        sh ATACseq.sh \\
+        sh CutTagseq.sh \\
         -i /data0/reference/encode-atac-seq-pipeline/hg38/bowtie2_index/GRCh38_no_alt_analysis_set_GCA_000001405.15.fasta \\
         -g /home/xilab/reference/encode-atac-seq-pipeline/hg38/hg38.knownGene.bed \\
         -b /data0/reference/encode-atac-seq-pipeline/hg38/hg38.blacklist.bed \\
@@ -384,66 +384,63 @@ cd $trim_path
 ls *.fastq | xargs fastqc -o ./ -t $threads
 
 
-# in case cutadapt  not output equal reads in paired fastq.
-# ls *.gz | grep '_R1'| while read id;
-# do
-# trim_galore \
-# --cores $threads \
-# --fastqc \
-# --nextera \
-# --length $length \
-# --output_dir $trim_path/$abpath \
-# --paired $id ${id/_R1/_R2}
-# done
-
 echo ">>>>>>>>>> Step 3: Aligning to Genome with Bowtie2-aligner <<<<<<<<<<"
 cd ${output_path} && mkdir -p ./3_aligned_Bowtie2 && cd ./3_aligned_Bowtie2 && bowtie2_mapping_path=`pwd`
 cd ${trim_path}
 
-# some problem in threads assign. bowtie2 and samtools
 if [[ "$paired" = true ]]
 then
-    ls *.cutadapt_R1.fastq | while read id;
-    do
+    # 使用 for 循环比 ls | while read 更稳健，能正确处理文件名中的空格
+    for id in *.cutadapt_R1.fastq; do
+        # 确保文件存在，防止通配符匹配失败
+        [[ -e "$id" ]] || continue
+        
+        # 提取样本前缀（去除 .cutadapt_R1.fastq）
+        sample_name="${id%.cutadapt_R1.fastq}"
+        
+        # 执行 CUT&Tag 优化的双端比对
         bowtie2 \
-            -p $threads \
+            -p "$threads" \
+            --local \
             --very-sensitive \
-            -x $bowtie2_index \
-            -1 $id \
-            -2 ${id/_R1/_R2} \
-            2> ${bowtie2_mapping_path}/${id%.cutadapt_R1.fastq}.bowtie2.log \
+            --no-mixed \
+            --no-discordant \
+            -I 10 \
+            -X 700 \
+            -x "$bowtie2_index" \
+            -1 "$id" \
+            -2 "${sample_name}.cutadapt_R2.fastq" \
+            --rg-id "${sample_name}" \
+            --rg "SM:${sample_name}" \
+            --rg "PL:ILLUMINA" \
+            --rg "LB:${sample_name}" \
+            2> "${bowtie2_mapping_path}/${sample_name}.bowtie2.log" \
         | samtools view -u -@ 4 \
-        | samtools sort -@ 4 > ${bowtie2_mapping_path}/${id%.cutadapt_R1.fastq}.sorted.bam
+        | samtools sort -@ 4 > "${bowtie2_mapping_path}/${sample_name}.sorted.bam"
     done
 else
-    ls *cutadapt.fastq | while read id;
-    do
+    # ⚠️ 注意：CUT&Tag 官方强烈不建议使用单端测序！
+    # 如果实在只有单端数据，只需优化比对速度和敏感度
+    for id in *cutadapt.fastq; do
+        [[ -e "$id" ]] || continue
+        sample_name="${id%.cutadapt.fastq}"
+        
         bowtie2 \
-            -p $threads \
+            -p "$threads" \
+            --local \
             --very-sensitive \
-            -x $bowtie2_index \
-            -U $id \
-            2> ${bowtie2_mapping_path}/${id%.cutadapt.fastq}.bowtie2.log \
+            -x "$bowtie2_index" \
+            -U "$id" \
+            --rg-id "${sample_name}" \
+            --rg "SM:${sample_name}" \
+            --rg "PL:ILLUMINA" \
+            --rg "LB:${sample_name}" \
+            2> "${bowtie2_mapping_path}/${sample_name}.bowtie2.log" \
         | samtools view -u -@ 4 \
-        | samtools sort -@ 4 > ${bowtie2_mapping_path}/${id%.cutadapt.fastq}.sorted.bam
+        | samtools sort -@ 4 > "${bowtie2_mapping_path}/${sample_name}.sorted.bam"
     done
 fi
 
-
-# ls *R1_val_1.fq.gz | grep _1 | while read id;
-# do
-# samplep=${id/_1/_2}
-# bowtie2 \
-# -p $threads \
-# --very-sensitive \
-# -x $bowtie2_index \
-# -1 $id \
-# -2 ${samplep/_R1/_R2} \
-# 2> ../bowtie2/${id%_R1_val_1.fq.gz}.bowtie2.log \
-# | samtools view -u -@ 4 \
-# | samtools sort -@ 4 > ../bowtie2/${id%_R1_val_1.fq.gz}.sorted.bam
-# done
-# wait
 
 echo ">>>>>>>>>> Step 4: Counting and Remove reads mapped to Mitochondrial <<<<<<<<<<"
 cd ${bowtie2_mapping_path}
@@ -456,32 +453,6 @@ mkdir raw_bam && mv *sorted.bam *sorted.bam.bai ./raw_bam
 ls *.bam | xargs -P $(($threads/4)) -n 1 sh -c 'samtools index $0 -@ 4'
 
 echo ">>>>>>>>>> Step 5: Remove PCR duplicates By picard MarkDuplicates or Samtools markdup <<<<<<<<<<"
-#ls *rmChrM.bam | while read id;
-#do
-#samtools sort -n -o ${id%bam}namesort.bam $id &
-#done
-#wait
-#
-#ls *namesort.bam | while read id;
-#do
-#samtools fixmate -m $id ${id%bam}fixmate.bam &
-#done
-#wait
-#
-#ls *fixmate.bam | while read id;
-#do
-#samtools sort -o ${id%bam}positionsort.bam $id &
-#done
-#wait
-#
-#ls *positionsort.bam | while read id;
-#do
-#samtools markdup -r -@ 8 ${id} ${id%.bam}.rmDup.bam &
-#done
-#wait
-#
-#rm *namesort.bam *fixmate.bam *positionsort.bam
-
 # 貌似这一步的picard MarkDuplicates多线程有些问题，貌似picard MarkDuplicates本身就会调用多线程？
 if [[ "$paired" = true ]]
 then
@@ -489,6 +460,7 @@ then
 else
     ls *rmChrM.bam | xargs -P $(($threads/4)) -n 1 sh -c 'samtools markdup -r -@ 4 -s $0 ${0%bam}rmDup.bam >& ${0%rmChrM.bam}rmDup.log'
 fi
+
 
 echo ">>>>>>>>>> Step 6: Remove multi-mapped reads and Remove temporary files <<<<<<<<<<"
 ls *rmDup.bam | xargs -P $(($threads/4)) -n 1 sh -c 'samtools view -h -@ 4 -q 30 $0 > ${0%.bam}.rmMulti.bam'
@@ -609,7 +581,7 @@ fi
 
 echo ">>>>>>>>>> Step 9: Generating analysis report with multiQC <<<<<<<<<<<"
 cd ${output_path} && mkdir -p ./5_multiQC && cd ./5_multiQC && multiqc_path=`pwd`
-multiqc -f ${output_path} --outdir ${multiqc_path} -c /home/xilab/reference/Scripts/config_example.yaml
+multiqc -f ${output_path} --outdir ${multiqc_path} -c /home/xilab/reference/Scripts/multiqc_config.yaml
 
 echo ">>>>>>>>>> Step-8: Delete unused files <<<<<<<<<<<"
 if [[ "$test" = true ]]

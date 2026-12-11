@@ -31,7 +31,36 @@ knitr::opts_chunk$set(
 ```
 
 ```{r}
-project.name <- 'Lmo3_SI_Adult_IR_3D'
+library(dplyr)
+library(Seurat)
+library(patchwork)
+library(scDblFinder)
+library(qs2)
+```
+
+```{r}
+species <- 'mouse'
+# project.name <- 'test'
+regress_out_cellcycle <- FALSE
+project.name <- basename(getwd())
+```
+
+```{r}
+if (species == 'mouse') {
+  s.genes <- readRDS('~/reference/Biology-Database/Cell-Cycles-Genes/Mouse/mouse.s.genes.rds')
+  g2m.genes <- readRDS('~/reference/Biology-Database/Cell-Cycles-Genes/Mouse/mouse.g2m.genes.rds')
+  mt_prefix <- "^mt-"
+}else if(species == 'human'){
+  s.genes <- cc.genes$s.genes
+  g2m.genes <- cc.genes$g2m.genes
+  mt_prefix <- "^MT-"
+}else if(species == 'fly'){
+  s.genes <- readRDS('~/reference/Biology-Database/Cell-Cycles-Genes/Fly/S.Genes.Symbol.rds')
+  g2m.genes <- readRDS('~/reference/Biology-Database/Cell-Cycles-Genes/Fly/G2M.Genes.Symbol.rds')
+  mt_prefix <- "^mt:"
+}else{
+  stop('Please set species properly, only support: mouse, human, fly and others.')
+}
 ```
 
 # Setup the Seurat Object
@@ -43,16 +72,27 @@ We start by reading in the data. The `Read10X()` function reads in the output of
 We next use the count matrix to create a `Seurat` object. The object serves as a container that contains both data (like the count matrix) and analysis (like PCA, or clustering results) for a single-cell dataset. For more information, check out our [Seurat object interaction vignette], or our [GitHub Wiki](https://github.com/satijalab/seurat/wiki). For example, in Seurat v5, the count matrix is stored in `pbmc[["RNA"]]$counts`.
 
 ```{r init}
-library(dplyr)
-library(Seurat)
-library(patchwork)
-
 # Load the PBMC dataset
-pbmc.data <- Read10X(data.dir = "../../../cellranger/Lmo3_SI_Adult_IR_3D/outs/filtered_feature_bc_matrix/")
+pbmc.data <- Read10X_h5(paste0("../../../CellBender/",basename(getwd()), "/cellbender_seurat.h5"))
 # Initialize the Seurat object with the raw (non-normalized data).
-pbmc <- CreateSeuratObject(counts = pbmc.data, project = project.name, min.cells = 3, min.features = 200)
+pbmc <- CreateSeuratObject(counts = pbmc.data, project = project.name, min.features = 100)
 pbmc
 ```
+
+# Remove doublets/multiplets
+
+```{r fig.width=6,fig.height=5}
+sce <- as.SingleCellExperiment(pbmc)
+sce <- scDblFinder(sce) 
+hist(sce$scDblFinder.score, breaks = 50, main = "scDblFinder score")
+print(table(sce$scDblFinder.class))
+nm <- colnames(sce)
+pbmc$scDblFinder_score <- sce$scDblFinder.score[match(colnames(pbmc), nm)]
+pbmc$scDblFinder_class <- sce$scDblFinder.class[match(colnames(pbmc), nm)]
+pbmc <- pbmc[, pbmc$scDblFinder_class == "singlet"]
+print(table(pbmc$scDblFinder_class))
+```
+
 <details>
   <summary>**What does data in a count matrix look like?**</summary>
 
@@ -88,7 +128,7 @@ Seurat allows you to easily explore QC metrics and filter cells based on any use
 
 ```{r mito}
 # The [[ operator can add columns to object metadata. This is a great place to stash QC stats
-pbmc[["percent.mt"]] <- PercentageFeatureSet(pbmc, pattern = "^mt-")
+pbmc[["percent.mt"]] <- PercentageFeatureSet(pbmc, pattern = mt_prefix)
 ```
 
 <details>
@@ -121,7 +161,7 @@ plot1 + plot2
 ```
 
 ```{r qc3, fig.height=7, fig.width=13}
-pbmc <- subset(pbmc, subset = nFeature_RNA > 500 & nFeature_RNA < 9000 & percent.mt < 10 & nCount_RNA < 1e5 & nCount_RNA > 800)
+pbmc <- subset(pbmc, subset = nFeature_RNA > 1000 & percent.mt < 10 & nCount_RNA > 3000)
 VlnPlot(pbmc, features = c("nFeature_RNA", "nCount_RNA", "percent.mt"), ncol = 3)
 plot1 <- FeatureScatter(pbmc, feature1 = "nCount_RNA", feature2 = "percent.mt") 
 plot2 <- FeatureScatter(pbmc, feature1 = "nCount_RNA", feature2 = "nFeature_RNA") 
@@ -130,6 +170,7 @@ plot1 + plot2
 
 ***
 
+
 # Normalizing the data
 
 After removing unwanted cells from the dataset, the next step is to normalize the data. By default, we employ a global-scaling normalization method "LogNormalize" that normalizes the feature expression measurements for each cell by the total expression, multiplies this by a scale factor (10,000 by default), and log-transforms the result. In Seurat v5, Normalized values are stored in `pbmc[["RNA"]]$data`.
@@ -137,13 +178,15 @@ After removing unwanted cells from the dataset, the next step is to normalize th
 
 
 ```{r normalize}
-pbmc <- NormalizeData(pbmc, normalization.method = "LogNormalize", scale.factor = 1e4)
+pbmc <- NormalizeData(pbmc)
 ```
 For clarity, in this previous line of code (and in future commands), we provide the default values for certain parameters in the function call. However, this isn't required and the same behavior can be achieved with:
 
-```{r normalize.default, eval = FALSE}
-# pbmc <- NormalizeData(pbmc)
+```{r}
+pbmc <- CellCycleScoring(pbmc, s.features = s.genes, g2m.features = g2m.genes)
 ```
+
+
 
 While this method of normalization is standard and widely used in scRNA-seq analysis, global-scaling relies on an assumption that each cell originally contains the same number of RNA molecules. We and others have developed alternative workflows for the single cell preprocessing that do not make these assumptions. For users who are interested, please check out our `SCTransform()` normalization workflow. The method is described in our[paper](https://genomebiology.biomedcentral.com/articles/10.1186/s13059-021-02584-9), with a separate vignette using Seurat [here](https://satijalab.org/seurat/articles/sctransform_vignette.html). The use of `SCTransform` replaces the need to run `NormalizeData`, `FindVariableFeatures`, or `ScaleData` (described below.)
 
@@ -155,7 +198,7 @@ We next calculate a subset of features that exhibit high cell-to-cell variation 
 Our procedure in Seurat is described in detail [here](https://doi.org/10.1016/j.cell.2019.05.031), and improves on previous versions by directly modeling the mean-variance relationship inherent in single-cell data, and is implemented in the `FindVariableFeatures()` function. By default, we return 2,000 features per dataset. These will be used in downstream analysis, like PCA.
 
 ```{r var_features, fig.height=5, fig.width=10}
-pbmc <- FindVariableFeatures(pbmc, selection.method = 'vst', nfeatures = 2000)
+pbmc <- FindVariableFeatures(pbmc, selection.method = 'vst', nfeatures = 5000)
 
 # Identify the 10 most highly variable genes
 top10 <- head(VariableFeatures(pbmc), 10)
@@ -179,18 +222,17 @@ Next, we apply a linear transformation ('scaling') that is a standard pre-proces
 * By default, only variable features are scaled. 
 * You can specify the `features` argument to scale additional features
 
-```{r regress, results='hide'}
-all.genes <- rownames(pbmc)
-pbmc <- ScaleData(pbmc, features = all.genes)
-```
-
 <details>
   <summary>**How can I remove unwanted sources of variation**</summary>
 
 In Seurat, we also use the `ScaleData()` function to remove unwanted sources of variation from a single-cell dataset. For example, we could 'regress out' heterogeneity associated with (for example) [cell cycle stage](https://satijalab.org/seurat/articles/cell_cycle_vignette), or mitochondrial contamination i.e.: 
 
-```{r regressvarmt, eval = FALSE}
-# pbmc <- ScaleData(pbmc, vars.to.regress = 'percent.mt')
+```{r regress, results='hide'}
+if (regress_out_cellcycle) {
+  pbmc <- ScaleData(pbmc, features = VariableFeatures(pbmc), vars.to.regress = c('S.Score', 'G2M.Score'))
+}else{
+  pbmc <- ScaleData(pbmc, features = VariableFeatures(pbmc))
+}
 ```
 
 However, particularly for advanced users who would like to use this functionality, we strongly recommend the use of our new normalization workflow, `SCTransform()`. The method is described in our [paper](https://genomebiology.biomedcentral.com/articles/10.1186/s13059-021-02584-9), with a separate vignette using Seurat [here](https://satijalab.org/seurat/articles/sctransform_vignette). As with `ScaleData()`, the function `SCTransform()` also includes a `vars.to.regress` parameter.
@@ -261,8 +303,9 @@ To cluster the cells, we next apply modularity optimization techniques such as t
 
 ```{r cluster}
 pbmc <- FindNeighbors(pbmc, dims = 1:20)
-pbmc <- FindClusters(pbmc, resolution = seq(0.2, 2,0.2), cluster.name = paste0('single_resolution_',seq(0.2, 2,0.2)))
-
+for (i in seq(0.2, 2,0.2)) {
+  pbmc <- FindClusters(pbmc, resolution = i, cluster.name = paste0('single_resolution_', i))
+}
 # Look at cluster IDs of the first 5 cells
 head(Idents(pbmc), 5)
 ```
@@ -283,6 +326,7 @@ pbmc <- RunTSNE(pbmc, dims = 1:20)
 ```
 
 ```{r umapplot, fig.height=8, fig.width=8}
+Idents(pbmc) <- "single_resolution_0.8"
 # note that you can set `label = TRUE` or use the LabelClusters function to help label individual clusters
 DimPlot(pbmc, reduction = 'umap')
 DimPlot(pbmc, reduction = 'tsne')
@@ -290,8 +334,14 @@ DimPlot(pbmc, reduction = 'tsne')
 
 You can save the object at this point so that it can easily be loaded back in without having to rerun the computationally intensive steps performed above, or easily shared with collaborators.
 
+```{r fig.width=10,fig.height=8}
+FeaturePlot(pbmc, features = c("nCount_RNA","nFeature_RNA","scDblFinder_score", "percent.mt"))
+```
+
+
 ```{r saveobject}
-saveRDS(pbmc, file = paste0(project.name, ".rds"))
+# saveRDS(pbmc, file = paste0(project.name, ".rds"))
+qs_save(pbmc, file = paste0(project.name, ".qs2"))
 ```
 
 ***

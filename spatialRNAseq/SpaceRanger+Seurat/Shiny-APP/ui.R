@@ -14,7 +14,7 @@ update_code <- function(source.code.path = "/data0/reference/Scripts/Shiny-spati
   file.copy(paste0(file.backup,".backup"),file.backup, overwrite = TRUE)
 }
 # Commented out lines bellow before debuging!!!  ****** Attention ********
-update_code()
+# update_code()
 
 # load parameters -  data.list and init the html reports
 suppressMessages(source("./Parameters.R", local = FALSE) )
@@ -114,7 +114,7 @@ app.ui <-   dashboardPage(
       )
     )
   )
-
+print('here')
 if (Encrypted.App) {
   ui <- secure_app(tags_bottom = tags$div(
                        tags$p(

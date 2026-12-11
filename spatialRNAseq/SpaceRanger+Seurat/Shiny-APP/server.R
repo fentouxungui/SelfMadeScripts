@@ -41,7 +41,7 @@ server <- function(input, output, session) {
   dataset.input <- reactive({
     message("Data: Loading scRNAseq Data - ", input$Dataset, " ...")
     if (is.null(names(cache.rds.list)) | ! input$Dataset %in% names(cache.rds.list)) {
-      Rds.raw <- readRDS(data.list$Rds[match(input$Dataset, data.list$Project.Name)])
+      Rds.raw <- UpdateSeuratObject(readRDS(data.list$Rds[match(input$Dataset, data.list$Project.Name)]))
       Rds.raw@project.name <- input$Dataset
       # change some columns in meta.data to factors
       columns.to.factor <- colnames(Rds.raw@meta.data)[check_df_level(Rds.raw@meta.data) & !check_df_factor(Rds.raw@meta.data)]
@@ -202,7 +202,7 @@ server <- function(input, output, session) {
     if(is.na(Gene.Revised())) { # Dimplot, Attention: wrong input gene will also output the dimplot!
         print(paste("{ Dataset:",input$Dataset, "}; { Action: DimPlot }; { Reduction:", input$DimensionReduction, "}; { Resolution: ", input$ClusterResolution, "}",sep = " "))
         p1 <- DimPlot(dataset.input(), reduction = input$DimensionReduction, label = input$ShowLabel, pt.size = input$PointSize, label.size = input$LabelSize, group.by = input$ClusterResolution)
-        p2 <- SpatialDimPlot(dataset.input(), label = input$ShowLabel, label.size = input$LabelSize, group.by = input$ClusterResolution, pt.size.factor = input$SpatialPointSize)
+        p2 <- SpatialDimPlot(dataset.input(), label = input$ShowLabel, label.size = input$LabelSize, group.by = input$ClusterResolution, pt.size.factor = input$SpatialPointSize * 1000)
         p1 + p2
     }else { # Feature plot
       temp.rds <- dataset.input()
@@ -210,7 +210,8 @@ server <- function(input, output, session) {
       # Gene.Revised()[1]: could set only use the first gene (input DL, get Dl and dl)
       print(paste("{ Dataset:",input$Dataset, "}; { Action: FeaturePlot }; { Reduction:", input$DimensionReduction, "}; { Feature: ", Gene.Revised(), "}",sep = " "))
       p1 <- FeaturePlot(temp.rds, features = Gene.Revised(), pt.size = input$PointSize, label = input$ShowLabel, label.size = input$LabelSize, reduction = input$DimensionReduction) + NoLegend()
-      p2 <- SpatialFeaturePlot(temp.rds, features = Gene.Revised(), pt.size.factor = input$SpatialPointSize, alpha = c(input$SpatialLowerTran, input$SpatialHighTran)) + theme(legend.position = "right")
+      print(paste0('right point size used: ', input$SpatialPointSize * 1000))
+      p2 <- SpatialFeaturePlot(temp.rds, features = Gene.Revised(), pt.size.factor = input$SpatialPointSize * 1000, alpha = c(input$SpatialLowerTran, input$SpatialHighTran)) + theme(legend.position = "right")
       g2 <- ggplot_build(p2)
       g1 <- ggplot_build(p1)
       g1$data[[1]]["colour"] <- g2$data[[1]]["fill"]
